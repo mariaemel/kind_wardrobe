@@ -23,6 +23,8 @@ from app.modules.organizations.schemas import (
     MemberPermissionsUpdateRequest,
     MemberResponse,
     MembersResponse,
+    MyInvitationResponse,
+    MyInvitationsResponse,
     MyOrganizationResponse,
     OrganizationContactsUpdateRequest,
     OrganizationCreateRequest,
@@ -69,6 +71,13 @@ async def map_points(
 async def my_organizations(session: SessionDep, user: CurrentUser) -> list[MyOrganizationResponse]:
     items = await service.list_my_organizations(session, user)
     return [MyOrganizationResponse(**item) for item in items]
+
+
+@router.get("/me/invitations", response_model=MyInvitationsResponse)
+async def my_invitations(session: SessionDep, user: CurrentUser) -> MyInvitationsResponse:
+    return MyInvitationsResponse(
+        items=[MyInvitationResponse(**item) for item in await service.list_my_invitations(session, user)]
+    )
 
 
 @router.get("/me/organization-status", response_model=OrganizationMembershipStatusResponse)

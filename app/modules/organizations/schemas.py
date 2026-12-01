@@ -314,8 +314,27 @@ class InvitationResponse(BaseModel):
     created_at: datetime
 
 
+class InvitationOrganizationBrief(BaseModel):
+    id: uuid.UUID
+    name: str
+
+
+class MyInvitationResponse(BaseModel):
+    id: uuid.UUID
+    token: str
+    email: str
+    organization: InvitationOrganizationBrief
+    permissions: list[str]
+    status: str
+    created_at: datetime
+
+
 class InvitationsResponse(BaseModel):
     items: list[InvitationResponse]
+
+
+class MyInvitationsResponse(BaseModel):
+    items: list[MyInvitationResponse]
 
 
 class MemberPermissionsUpdateRequest(BaseModel):

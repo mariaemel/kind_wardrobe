@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     max_upload_size_bytes: int = 5 * 1024 * 1024
     max_images_per_item: int = 5
 
+    yandex_geocoder_api_key: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:

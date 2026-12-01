@@ -48,26 +48,43 @@ def normalize_schedule(raw: dict | None) -> dict[str, dict]:
 
 def format_working_hours(schedule: dict | None) -> str:
     normalized = normalize_schedule(schedule)
-    open_days = [
-        (day, normalized[day]["from"], normalized[day]["to"])
-        for day in DAY_ORDER
-        if normalized[day]["is_open"]
-    ]
-    if not open_days:
+
+    groups: list[tuple[list[int], str, str]] = []
+
+    for index, day in enumerate(DAY_ORDER):
+        value = normalized[day]
+
+        if not value["is_open"]:
+            continue
+
+        start = value["from"] or ""
+        end = value["to"] or ""
+
+        if (
+            groups
+            and groups[-1][0][-1] == index - 1
+            and groups[-1][1] == start
+            and groups[-1][2] == end
+        ):
+            groups[-1][0].append(index)
+        else:
+            groups.append(([index], start, end))
+
+    if not groups:
         return "По договорённости"
 
-    groups: list[tuple[list[str], str, str]] = []
-    for day, start, end in open_days:
-        if groups and groups[-1][1] == start and groups[-1][2] == end:
-            groups[-1][0].append(day)
-        else:
-            groups.append(([day], start or "", end or ""))
-
     parts: list[str] = []
-    for days, start, end in groups:
-        if len(days) == 1:
-            label = DAY_LABELS[days[0]]
+
+    for indices, start, end in groups:
+        if len(indices) == 7:
+            label = "Ежедневно"
+        elif len(indices) == 1:
+            label = DAY_LABELS[DAY_ORDER[indices[0]]]
         else:
-            label = f"{DAY_LABELS[days[0]]}-{DAY_LABELS[days[-1]]}"
+            first_day = DAY_LABELS[DAY_ORDER[indices[0]]]
+            last_day = DAY_LABELS[DAY_ORDER[indices[-1]]]
+            label = f"{first_day}-{last_day}"
+
         parts.append(f"{label} {start}–{end}")
+
     return ", ".join(parts)

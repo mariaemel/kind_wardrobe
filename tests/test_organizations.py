@@ -200,6 +200,50 @@ async def test_edit_requires_permissions(client: AsyncClient, session, make_user
     assert any(item["id"] == str(org.id) for item in mine.json())
 
 
+async def test_address_geocodes_when_coords_missing(
+    client: AsyncClient, session, make_user, auth_header, monkeypatch
+) -> None:
+    owner = await make_user(city="Екатеринбург")
+    org = await _make_org(session, owner)
+
+    async def fake_geocode(city: str, address_line: str) -> tuple[float, float] | None:
+        assert city == "Екатеринбург"
+        assert address_line == "ул. Малышева, 36"
+        return 56.8375, 60.5970
+
+    monkeypatch.setattr(
+        "app.modules.organizations.service.geocode_address",
+        fake_geocode,
+    )
+
+    created = await client.post(
+        f"/api/v1/organizations/{org.id}/addresses",
+        headers=auth_header(owner),
+        json={
+            "address_line": "ул. Малышева, 36",
+            "city": "Екатеринбург",
+            "working_hours": "Пн-Пт 10:00–19:00",
+        },
+    )
+    assert created.status_code == 201, created.text
+    address = next(
+        item
+        for item in created.json()["addresses"]
+        if item["address_line"] == "ул. Малышева, 36"
+    )
+    assert address["latitude"] == 56.8375
+    assert address["longitude"] == 60.5970
+
+    points = await client.get(
+        "/api/v1/organizations/map-points",
+        params={"city": "Екатеринбург"},
+    )
+    assert points.status_code == 200
+    point = next(item for item in points.json()["items"] if item["id"] == address["id"])
+    assert point["latitude"] == 56.8375
+    assert point["longitude"] == 60.5970
+
+
 async def test_address_crud_and_acceptance_rules(
     client: AsyncClient, session, make_user, auth_header
 ) -> None:
@@ -309,6 +353,21 @@ async def test_invite_accept_update_and_remove_member(
     assert pending.status_code == 200
     assert len(pending.json()["items"]) == 1
 
+    mine = await client.get("/api/v1/me/invitations", headers=auth_header(invitee))
+    assert mine.status_code == 200
+    assert len(mine.json()["items"]) == 1
+    my_invite = mine.json()["items"][0]
+    assert my_invite["token"] == token
+    assert my_invite["email"] == invitee.email
+    assert my_invite["status"] == "pending"
+    assert my_invite["organization"]["id"] == str(org.id)
+    assert my_invite["organization"]["name"] == org.name
+    assert OrgPermission.CONFIRM_TRANSFERS.value in my_invite["permissions"]
+
+    owner_mine = await client.get("/api/v1/me/invitations", headers=auth_header(owner))
+    assert owner_mine.status_code == 200
+    assert owner_mine.json()["items"] == []
+
     blocked = await client.post(
         f"/api/v1/organization-invitations/{token}/accept",
         headers=auth_header(other_owner),
@@ -323,6 +382,10 @@ async def test_invite_accept_update_and_remove_member(
     assert OrgPermission.CHAT.value in accepted.json()["viewer_permissions"]
     assert OrgPermission.EDIT_GENERAL_INFO.value in accepted.json()["viewer_permissions"]
     assert OrgPermission.CONFIRM_TRANSFERS.value in accepted.json()["viewer_permissions"]
+
+    mine_after = await client.get("/api/v1/me/invitations", headers=auth_header(invitee))
+    assert mine_after.status_code == 200
+    assert mine_after.json()["items"] == []
 
     members = await client.get(
         f"/api/v1/organizations/{org.id}/members",

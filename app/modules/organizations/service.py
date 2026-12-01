@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import AppError, ConflictError, NotFoundError, PermissionDeniedError
+from app.core.geocoding import geocode_address
 from app.core.media import delete_media_file, save_image
 from app.modules.accounts.cities import validate_city
 from app.modules.accounts.models import User
@@ -261,9 +262,15 @@ async def list_map_points(
 ) -> list[dict]:
     orgs, _ = await list_organizations(session, q=q, city=city, page=1, page_size=1000)
     points: list[dict] = []
+    dirty = False
     for org in orgs:
         for address in org.addresses:
             if city and address.city not in city:
+                continue
+            if await _ensure_coordinates(address):
+                session.add(address)
+                dirty = True
+            if address.latitude is None or address.longitude is None:
                 continue
             points.append(
                 {
@@ -279,6 +286,8 @@ async def list_map_points(
                     "longitude": address.longitude,
                 }
             )
+    if dirty:
+        await session.commit()
     return points
 
 
@@ -428,7 +437,7 @@ def _validated_city(value: str | None) -> str | None:
 
 def _build_address(organization_id: uuid.UUID, item: AddressUpsertRequest, sort_order: int) -> OrganizationAddress:
     schedule = item.schedule.to_storage() if item.schedule is not None else normalize_schedule(None)
-    working_hours = item.working_hours or format_working_hours(schedule)
+    working_hours = format_working_hours(schedule)
     city = _validated_city(item.city) or item.city
     return OrganizationAddress(
         organization_id=organization_id,
@@ -443,6 +452,16 @@ def _build_address(organization_id: uuid.UUID, item: AddressUpsertRequest, sort_
     )
 
 
+async def _ensure_coordinates(address: OrganizationAddress) -> bool:
+    if address.latitude is not None and address.longitude is not None:
+        return False
+    coords = await geocode_address(address.city, address.address_line)
+    if coords is None:
+        return False
+    address.latitude, address.longitude = coords
+    return True
+
+
 async def replace_addresses(
     session: AsyncSession,
     organization_id: uuid.UUID,
@@ -455,7 +474,9 @@ async def replace_addresses(
         await session.delete(existing)
     await session.flush()
     for index, item in enumerate(addresses):
-        session.add(_build_address(org.id, item, index))
+        address = _build_address(org.id, item, index)
+        await _ensure_coordinates(address)
+        session.add(address)
     await session.commit()
     org = await _load_public_org(session, org.id)
     await _sync_org_city(session, org)
@@ -468,7 +489,9 @@ async def create_address(
 ) -> dict:
     org = await _require_permission(session, organization_id, user, OrgPermission.EDIT_ADDRESSES)
     org = await _load_public_org(session, org.id)
-    session.add(_build_address(org.id, payload, len(org.addresses)))
+    address = _build_address(org.id, payload, len(org.addresses))
+    await _ensure_coordinates(address)
+    session.add(address)
     await session.commit()
     org = await _load_public_org(session, org.id)
     await _sync_org_city(session, org)
@@ -496,6 +519,7 @@ async def update_address(
     address.latitude = built.latitude
     address.longitude = built.longitude
     address.sort_order = built.sort_order
+    await _ensure_coordinates(address)
     session.add(address)
     await session.commit()
     org = await _load_public_org(session, organization_id)
@@ -632,6 +656,42 @@ async def list_invitations(session: AsyncSession, organization_id: uuid.UUID, us
         }
         for item in result.scalars().all()
     ]
+
+
+async def list_my_invitations(session: AsyncSession, user: User) -> list[dict]:
+    result = await session.execute(
+        select(OrganizationInvitation)
+        .options(selectinload(OrganizationInvitation.organization))
+        .where(
+            OrganizationInvitation.email == user.email.lower(),
+            OrganizationInvitation.status == InvitationStatus.PENDING,
+        )
+        .order_by(OrganizationInvitation.created_at.desc())
+    )
+    membership = await _user_membership(session, user.id)
+    member_org_id = membership.organization_id if membership is not None else None
+    items: list[dict] = []
+    for invitation in result.scalars().all():
+        if member_org_id is not None and invitation.organization_id == member_org_id:
+            continue
+        organization = invitation.organization
+        if organization is None or not organization.is_active:
+            continue
+        items.append(
+            {
+                "id": invitation.id,
+                "token": invitation.token,
+                "email": invitation.email,
+                "organization": {
+                    "id": organization.id,
+                    "name": organization.name,
+                },
+                "permissions": invitation.permissions,
+                "status": invitation.status.value,
+                "created_at": invitation.created_at,
+            }
+        )
+    return items
 
 
 async def revoke_invitation(
