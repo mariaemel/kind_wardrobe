@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, true
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, false, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db_base import Base, TimestampMixin, UUIDPrimaryKeyMixin, str_enum
@@ -29,6 +29,8 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     city: Mapped[str | None] = mapped_column(String(100))
     about: Mapped[str | None] = mapped_column(Text)
     avatar_url: Mapped[str | None] = mapped_column(String(500))
+    volunteer_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    volunteer_skills: Mapped[str | None] = mapped_column(Text)
 
     system_role: Mapped[SystemRole] = mapped_column(
         str_enum(SystemRole), default=SystemRole.USER, server_default=SystemRole.USER.value

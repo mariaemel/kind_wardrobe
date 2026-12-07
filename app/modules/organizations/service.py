@@ -378,8 +378,12 @@ async def update_contacts(
 ) -> dict:
     org = await _require_permission(session, organization_id, user, OrgPermission.EDIT_CONTACTS)
     data = payload.model_dump(exclude_unset=True)
-    if "email" in data and data["email"] is not None:
-        data["email"] = str(data["email"]).lower()
+    if "email" in data:
+        membership = await get_membership(session, organization_id, user.id)
+        if membership is None or membership.role is not OrgMemberRole.REPRESENTATIVE:
+            raise PermissionDeniedError("Изменять email организации может только представитель")
+        if data["email"] is not None:
+            data["email"] = str(data["email"]).lower()
     for field, value in data.items():
         setattr(org, field, value)
     session.add(org)
@@ -698,7 +702,11 @@ async def revoke_invitation(
     session: AsyncSession, organization_id: uuid.UUID, invitation_id: uuid.UUID, user: User
 ) -> None:
     await _require_permission(session, organization_id, user, OrgPermission.MANAGE_MEMBERS)
-    invitation = await session.get(OrganizationInvitation, invitation_id)
+    invitation = await session.scalar(
+        select(OrganizationInvitation)
+        .where(OrganizationInvitation.id == invitation_id)
+        .with_for_update()
+    )
     if invitation is None or invitation.organization_id != organization_id:
         raise NotFoundError("Приглашение не найдено")
     invitation.status = InvitationStatus.REVOKED
@@ -716,29 +724,14 @@ def _grant_invitation(invitation: OrganizationInvitation, user: User) -> Organiz
         permissions=list(invitation.permissions),
     )
 
-
-async def claim_pending_invitation(session: AsyncSession, user: User) -> None:
-    invitation = await session.scalar(
-        select(OrganizationInvitation)
-        .where(
-            OrganizationInvitation.email == user.email.lower(),
-            OrganizationInvitation.status == InvitationStatus.PENDING,
-        )
-        .order_by(OrganizationInvitation.created_at.desc())
-        .limit(1)
-    )
-    if invitation is None or await _user_membership(session, user.id) is not None:
-        return
-    session.add(_grant_invitation(invitation, user))
-    session.add(invitation)
-
-
 async def accept_invitation(session: AsyncSession, token: str, user: User) -> dict:
     result = await session.execute(
-        select(OrganizationInvitation).where(
+        select(OrganizationInvitation)
+        .where(
             OrganizationInvitation.token == token,
             OrganizationInvitation.status == InvitationStatus.PENDING,
         )
+        .with_for_update()
     )
     invitation = result.scalar_one_or_none()
     if invitation is None:

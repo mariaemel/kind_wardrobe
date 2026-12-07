@@ -15,6 +15,8 @@ async def test_user_defaults(make_user, session: AsyncSession) -> None:
     assert user.system_role == SystemRole.USER
     assert user.is_active is True
     assert user.is_admin is False
+    assert user.volunteer_enabled is False
+    assert user.volunteer_skills is None
     assert user.created_at is not None
 
 

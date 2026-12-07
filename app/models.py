@@ -9,6 +9,7 @@ from app.modules.organizations.models import (
     OrganizationInvitation,
     OrganizationMember,
 )
+from app.modules.volunteering.models import VolunteerResponse, VolunteerTask
 
 __all__ = [
     "AuthLockout",
@@ -26,4 +27,6 @@ __all__ = [
     "Transfer",
     "TransferHistoryEntry",
     "User",
+    "VolunteerResponse",
+    "VolunteerTask",
 ]

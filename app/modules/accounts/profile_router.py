@@ -19,6 +19,8 @@ async def to_profile_response(session: AsyncSession, user: User) -> ProfileRespo
         city=user.city,
         about=user.about,
         avatar_url=user.avatar_url,
+        volunteer_enabled=user.volunteer_enabled,
+        volunteer_skills=user.volunteer_skills,
         items_saved=eco["items_saved"],
         items_received=eco["items_received"],
         items_transferred=eco["items_transferred"],

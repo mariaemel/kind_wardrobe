@@ -110,6 +110,8 @@ class ProfileResponse(BaseModel):
     city: str | None
     about: str | None
     avatar_url: str | None
+    volunteer_enabled: bool = False
+    volunteer_skills: str | None = None
     items_saved: int = 0
     items_received: int = 0
     items_transferred: int = 0
