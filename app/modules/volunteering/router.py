@@ -247,11 +247,31 @@ async def list_organization_task_responses(
     task_id: uuid.UUID,
     user: CurrentUser,
     session: SessionDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
 ) -> VolunteerResponsesListResponse:
-    items = await service.list_task_responses(session, organization_id, task_id, user)
+    items, counts = await service.list_task_responses(
+        session, organization_id, task_id, user, status=status_filter
+    )
     return VolunteerResponsesListResponse(
         items=[VolunteerResponseItem(**item) for item in items],
         total=len(items),
+        **counts,
+    )
+
+
+@router.get(
+    "/organizations/{organization_id}/volunteer-tasks/{task_id}/responses/{response_id}",
+    response_model=VolunteerResponseItem,
+)
+async def get_organization_task_response(
+    organization_id: uuid.UUID,
+    task_id: uuid.UUID,
+    response_id: uuid.UUID,
+    user: CurrentUser,
+    session: SessionDep,
+) -> VolunteerResponseItem:
+    return VolunteerResponseItem(
+        **await service.get_task_response(session, organization_id, task_id, response_id, user)
     )
 
 

@@ -9,6 +9,7 @@ from app.modules.organizations.models import (
     OrganizationInvitation,
     OrganizationMember,
 )
+from app.modules.notifications.models import Notification
 from app.modules.volunteering.models import VolunteerResponse, VolunteerTask
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "ChatMessage",
     "Listing",
     "ListingPhoto",
+    "Notification",
     "Organization",
     "OrganizationAcceptanceRules",
     "OrganizationAddress",

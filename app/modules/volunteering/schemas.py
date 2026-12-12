@@ -118,6 +118,8 @@ class VolunteerTaskResponse(BaseModel):
     volunteers_needed: int
     volunteers_accepted: int
     seats_left: int
+    responses_total: int = 0
+    responses_pending: int = 0
     status: str
     status_label: str
     viewer_response_status: str | None = None
@@ -140,15 +142,31 @@ class VolunteerResponseItem(BaseModel):
     user_id: uuid.UUID
     user_name: str
     user_city: str | None
+    user_avatar_url: str | None = None
     volunteer_skills: str | None
     status: str
     status_label: str
+    can_decide: bool = False
+    decided_at: datetime | None = None
+    cancelled_at: datetime | None = None
     created_at: datetime
+    task_title: str | None = None
+    task_event_date: date | None = None
+    task_time_from: time | None = None
+    task_time_to: time | None = None
+    task_address_line: str | None = None
+    volunteers_accepted: int | None = None
+    volunteers_needed: int | None = None
 
 
 class VolunteerResponsesListResponse(BaseModel):
     items: list[VolunteerResponseItem]
     total: int
+    pending_count: int = 0
+    accepted_count: int = 0
+    rejected_count: int = 0
+    volunteers_accepted: int = 0
+    volunteers_needed: int = 0
 
 
 class HelpTypesResponse(BaseModel):

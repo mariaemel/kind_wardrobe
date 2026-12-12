@@ -19,6 +19,7 @@ from app.modules.volunteering.catalog import (
     VolunteerResponseStatus,
     VolunteerTaskStatus,
 )
+from app.modules.volunteering import notifications as volunteer_notifications
 from app.modules.volunteering.models import VolunteerResponse, VolunteerTask
 from app.modules.volunteering.schemas import (
     VolunteerProfileUpdateRequest,
@@ -107,6 +108,26 @@ async def _accepted_count(session: AsyncSession, task_id: uuid.UUID) -> int:
     return int(result.scalar_one())
 
 
+async def _response_status_count(
+    session: AsyncSession, task_id: uuid.UUID, status: VolunteerResponseStatus
+) -> int:
+    result = await session.execute(
+        select(func.count())
+        .select_from(VolunteerResponse)
+        .where(VolunteerResponse.task_id == task_id, VolunteerResponse.status == status)
+    )
+    return int(result.scalar_one())
+
+
+async def _responses_total(session: AsyncSession, task_id: uuid.UUID) -> int:
+    result = await session.execute(
+        select(func.count())
+        .select_from(VolunteerResponse)
+        .where(VolunteerResponse.task_id == task_id)
+    )
+    return int(result.scalar_one())
+
+
 async def _viewer_response(
     session: AsyncSession, task_id: uuid.UUID, user_id: uuid.UUID | None
 ) -> VolunteerResponse | None:
@@ -147,6 +168,8 @@ def serialize_task(
     accepted: int,
     viewer: User | None = None,
     response: VolunteerResponse | None = None,
+    responses_total: int = 0,
+    responses_pending: int = 0,
 ) -> dict:
     seats_left = max(task.volunteers_needed - accepted, 0)
     response_status = response.status.value if response is not None else None
@@ -174,6 +197,8 @@ def serialize_task(
         "volunteers_needed": task.volunteers_needed,
         "volunteers_accepted": accepted,
         "seats_left": seats_left,
+        "responses_total": responses_total,
+        "responses_pending": responses_pending,
         "status": task.status.value,
         "status_label": TASK_STATUS_LABELS[task.status],
         "viewer_response_status": response_status,
@@ -181,6 +206,60 @@ def serialize_task(
         "can_apply": _can_apply(task, accepted=accepted, viewer=viewer, response=response),
         "created_at": task.created_at,
         "updated_at": task.updated_at,
+    }
+
+
+async def _serialize_task(
+    session: AsyncSession,
+    task: VolunteerTask,
+    *,
+    viewer: User | None = None,
+    response: VolunteerResponse | None = None,
+) -> dict:
+    accepted = await _accepted_count(session, task.id)
+    if response is None and viewer is not None:
+        response = await _viewer_response(session, task.id, viewer.id)
+    return serialize_task(
+        task,
+        accepted=accepted,
+        viewer=viewer,
+        response=response,
+        responses_total=await _responses_total(session, task.id),
+        responses_pending=await _response_status_count(
+            session, task.id, VolunteerResponseStatus.PENDING
+        ),
+    )
+
+
+def _serialize_response_item(
+    response: VolunteerResponse,
+    volunteer: User,
+    task: VolunteerTask,
+    *,
+    accepted: int,
+    can_decide: bool = False,
+) -> dict:
+    return {
+        "id": response.id,
+        "task_id": response.task_id,
+        "user_id": volunteer.id,
+        "user_name": volunteer.name,
+        "user_city": volunteer.city,
+        "user_avatar_url": volunteer.avatar_url,
+        "volunteer_skills": volunteer.volunteer_skills,
+        "status": response.status.value,
+        "status_label": RESPONSE_STATUS_LABELS[response.status],
+        "can_decide": can_decide,
+        "decided_at": response.decided_at,
+        "cancelled_at": response.cancelled_at,
+        "created_at": response.created_at,
+        "task_title": task.title,
+        "task_event_date": task.event_date,
+        "task_time_from": task.time_from,
+        "task_time_to": task.time_to,
+        "task_address_line": task.address_line,
+        "volunteers_accepted": accepted,
+        "volunteers_needed": task.volunteers_needed,
     }
 
 
@@ -243,7 +322,7 @@ async def create_task(
     session.add(task)
     await session.commit()
     task = await _load_task(session, task.id, organization_id=organization_id, include_draft=True)
-    return serialize_task(task, accepted=0, viewer=user)
+    return await _serialize_task(session, task, viewer=user)
 
 
 async def update_task(
@@ -258,6 +337,7 @@ async def update_task(
     if task.status in {VolunteerTaskStatus.COMPLETED, VolunteerTaskStatus.CANCELLED}:
         raise ConflictError("Нельзя изменить завершённую или отменённую задачу")
 
+    before = (task.event_date, task.time_from, task.time_to, task.city, task.address_line)
     data = payload.model_dump(exclude_unset=True)
     if "address_id" in data or "city" in data or "address_line" in data:
         address_id, city, address_line = await _resolve_location(
@@ -294,9 +374,27 @@ async def update_task(
         await _sync_recruitment_status(session, task.id)
 
     task = await _load_task(session, task.id, organization_id=organization_id, include_draft=True)
-    accepted = await _accepted_count(session, task.id)
-    response = await _viewer_response(session, task.id, user.id)
-    return serialize_task(task, accepted=accepted, viewer=user, response=response)
+    after = (task.event_date, task.time_from, task.time_to, task.city, task.address_line)
+    if before != after and task.status != VolunteerTaskStatus.DRAFT:
+        active = await session.execute(
+            select(VolunteerResponse.user_id).where(
+                VolunteerResponse.task_id == task.id,
+                VolunteerResponse.status.in_(
+                    (
+                        VolunteerResponseStatus.PENDING,
+                        VolunteerResponseStatus.ACCEPTED,
+                    )
+                ),
+            )
+        )
+        await volunteer_notifications.notify_task_updated(
+            session,
+            task=task,
+            recipient_ids=[row[0] for row in active.all()],
+        )
+        await session.commit()
+
+    return await _serialize_task(session, task, viewer=user)
 
 
 async def publish_task(
@@ -311,7 +409,7 @@ async def publish_task(
     session.add(task)
     await session.commit()
     task = await _load_task(session, task.id, organization_id=organization_id, include_draft=True)
-    return serialize_task(task, accepted=0, viewer=user)
+    return await _serialize_task(session, task, viewer=user)
 
 
 async def complete_task(
@@ -338,8 +436,9 @@ async def complete_task(
     session.add(task)
     await session.commit()
     task = await _load_task(session, task.id, organization_id=organization_id, include_draft=True)
-    accepted = await _accepted_count(session, task.id)
-    return serialize_task(task, accepted=accepted, viewer=user)
+    await volunteer_notifications.notify_task_completed(session, task=task)
+    await session.commit()
+    return await _serialize_task(session, task, viewer=user)
 
 
 async def cancel_task(
@@ -349,13 +448,13 @@ async def cancel_task(
     task = await _load_task(session, task_id, organization_id=organization_id, include_draft=True)
     if task.status in {VolunteerTaskStatus.COMPLETED, VolunteerTaskStatus.CANCELLED}:
         raise ConflictError("Задачу нельзя отменить в текущем статусе")
+    await volunteer_notifications.notify_task_cancelled(session, task=task)
     task.status = VolunteerTaskStatus.CANCELLED
     task.cancelled_at = datetime.now(UTC)
     session.add(task)
     await session.commit()
     task = await _load_task(session, task.id, organization_id=organization_id, include_draft=True)
-    accepted = await _accepted_count(session, task.id)
-    return serialize_task(task, accepted=accepted, viewer=user)
+    return await _serialize_task(session, task, viewer=user)
 
 
 async def _sync_recruitment_status(session: AsyncSession, task_id: uuid.UUID) -> VolunteerTask:
@@ -379,10 +478,15 @@ async def _sync_recruitment_status(session: AsyncSession, task_id: uuid.UUID) ->
                 )
             )
             now = datetime.now(UTC)
-            for response in pending.scalars().all():
+            rejected = list(pending.scalars().all())
+            for response in rejected:
                 response.status = VolunteerResponseStatus.REJECTED
                 response.decided_at = now
                 session.add(response)
+            if rejected:
+                await volunteer_notifications.notify_auto_rejected(
+                    session, task=task, responses=rejected
+                )
             await session.commit()
     elif task.status == VolunteerTaskStatus.RECRUITMENT_CLOSED:
         task.status = VolunteerTaskStatus.RECRUITMENT_OPEN
@@ -433,9 +537,7 @@ async def list_org_tasks(
     tasks = list(result.scalars().all())
     items: list[dict] = []
     for task in tasks:
-        accepted = await _accepted_count(session, task.id)
-        response = await _viewer_response(session, task.id, user.id)
-        items.append(serialize_task(task, accepted=accepted, viewer=user, response=response))
+        items.append(await _serialize_task(session, task, viewer=user))
     return items, total
 
 
@@ -449,9 +551,7 @@ async def get_org_task(
     ):
         raise PermissionDeniedError("Недостаточно прав для просмотра задачи")
     task = await _load_task(session, task_id, organization_id=organization_id, include_draft=True)
-    accepted = await _accepted_count(session, task.id)
-    response = await _viewer_response(session, task.id, user.id)
-    return serialize_task(task, accepted=accepted, viewer=user, response=response)
+    return await _serialize_task(session, task, viewer=user)
 
 
 async def list_public_tasks(
@@ -485,9 +585,7 @@ async def list_public_tasks(
     tasks = list(result.scalars().all())
     items: list[dict] = []
     for task in tasks:
-        accepted = await _accepted_count(session, task.id)
-        response = await _viewer_response(session, task.id, viewer.id if viewer else None)
-        items.append(serialize_task(task, accepted=accepted, viewer=viewer, response=response))
+        items.append(await _serialize_task(session, task, viewer=viewer))
     return items, total
 
 
@@ -495,9 +593,7 @@ async def get_public_task(
     session: AsyncSession, task_id: uuid.UUID, viewer: User | None = None
 ) -> dict:
     task = await _load_task(session, task_id, include_draft=False)
-    accepted = await _accepted_count(session, task.id)
-    response = await _viewer_response(session, task.id, viewer.id if viewer else None)
-    return serialize_task(task, accepted=accepted, viewer=viewer, response=response)
+    return await _serialize_task(session, task, viewer=viewer)
 
 
 async def apply_to_task(session: AsyncSession, task_id: uuid.UUID, user: User) -> dict:
@@ -524,7 +620,7 @@ async def apply_to_task(session: AsyncSession, task_id: uuid.UUID, user: User) -
             existing.cancelled_at = None
             existing.decided_at = None
             session.add(existing)
-            await session.commit()
+            await session.flush()
             response = existing
         else:
             raise ConflictError("У вас уже есть отклик на эту задачу")
@@ -535,11 +631,15 @@ async def apply_to_task(session: AsyncSession, task_id: uuid.UUID, user: User) -
             status=VolunteerResponseStatus.PENDING,
         )
         session.add(response)
-        await session.commit()
+        await session.flush()
+
+    await volunteer_notifications.notify_new_response(
+        session, task=task, volunteer=user, response_id=response.id
+    )
+    await session.commit()
 
     task = await _load_task(session, task.id)
-    accepted = await _accepted_count(session, task.id)
-    return serialize_task(task, accepted=accepted, viewer=user, response=response)
+    return await _serialize_task(session, task, viewer=user, response=response)
 
 
 async def cancel_my_response(session: AsyncSession, task_id: uuid.UUID, user: User) -> dict:
@@ -554,15 +654,24 @@ async def cancel_my_response(session: AsyncSession, task_id: uuid.UUID, user: Us
     response.status = VolunteerResponseStatus.CANCELLED_BY_USER
     response.cancelled_at = datetime.now(UTC)
     session.add(response)
+    if was_accepted:
+        await volunteer_notifications.notify_participation_cancelled(
+            session, task=task, volunteer=user, response_id=response.id
+        )
     await session.commit()
 
     if was_accepted:
         await _sync_recruitment_status(session, task.id)
 
     task = await _load_task(session, task.id)
-    accepted = await _accepted_count(session, task.id)
-    response = await _viewer_response(session, task.id, user.id)
-    return serialize_task(task, accepted=accepted, viewer=user, response=response)
+    return await _serialize_task(session, task, viewer=user)
+
+
+def _can_decide_response(task: VolunteerTask, response: VolunteerResponse) -> bool:
+    return (
+        response.status == VolunteerResponseStatus.PENDING
+        and task.status == VolunteerTaskStatus.RECRUITMENT_OPEN
+    )
 
 
 async def list_task_responses(
@@ -570,33 +679,80 @@ async def list_task_responses(
     organization_id: uuid.UUID,
     task_id: uuid.UUID,
     user: User,
-) -> list[dict]:
+    *,
+    status: str | None = None,
+) -> tuple[list[dict], dict[str, int]]:
     await _require_org_permission(
         session, organization_id, user, OrgPermission.REVIEW_VOLUNTEER_RESPONSES
     )
-    await _load_task(session, task_id, organization_id=organization_id, include_draft=True)
-    result = await session.execute(
+    task = await _load_task(session, task_id, organization_id=organization_id, include_draft=True)
+    query = (
         select(VolunteerResponse, User)
         .join(User, User.id == VolunteerResponse.user_id)
         .where(VolunteerResponse.task_id == task_id)
-        .order_by(VolunteerResponse.created_at.asc())
     )
+    if status:
+        try:
+            status_enum = VolunteerResponseStatus(status)
+        except ValueError as exc:
+            raise ConflictError("Некорректный статус отклика") from exc
+        query = query.where(VolunteerResponse.status == status_enum)
+    query = query.order_by(VolunteerResponse.created_at.asc())
+
+    result = await session.execute(query)
+    accepted = await _accepted_count(session, task.id)
     items: list[dict] = []
     for response, volunteer in result.all():
         items.append(
-            {
-                "id": response.id,
-                "task_id": response.task_id,
-                "user_id": volunteer.id,
-                "user_name": volunteer.name,
-                "user_city": volunteer.city,
-                "volunteer_skills": volunteer.volunteer_skills,
-                "status": response.status.value,
-                "status_label": RESPONSE_STATUS_LABELS[response.status],
-                "created_at": response.created_at,
-            }
+            _serialize_response_item(
+                response,
+                volunteer,
+                task,
+                accepted=accepted,
+                can_decide=_can_decide_response(task, response),
+            )
         )
-    return items
+    counts = {
+        "pending_count": await _response_status_count(
+            session, task.id, VolunteerResponseStatus.PENDING
+        ),
+        "accepted_count": await _response_status_count(
+            session, task.id, VolunteerResponseStatus.ACCEPTED
+        ),
+        "rejected_count": await _response_status_count(
+            session, task.id, VolunteerResponseStatus.REJECTED
+        ),
+        "volunteers_accepted": accepted,
+        "volunteers_needed": task.volunteers_needed,
+    }
+    return items, counts
+
+
+async def get_task_response(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    task_id: uuid.UUID,
+    response_id: uuid.UUID,
+    user: User,
+) -> dict:
+    await _require_org_permission(
+        session, organization_id, user, OrgPermission.REVIEW_VOLUNTEER_RESPONSES
+    )
+    task = await _load_task(session, task_id, organization_id=organization_id, include_draft=True)
+    response = await session.get(VolunteerResponse, response_id)
+    if response is None or response.task_id != task.id:
+        raise NotFoundError("Отклик не найден")
+    volunteer = await session.get(User, response.user_id)
+    if volunteer is None:
+        raise NotFoundError("Отклик не найден")
+    accepted = await _accepted_count(session, task.id)
+    return _serialize_response_item(
+        response,
+        volunteer,
+        task,
+        accepted=accepted,
+        can_decide=_can_decide_response(task, response),
+    )
 
 
 async def accept_response(
@@ -630,21 +786,22 @@ async def accept_response(
     response.status = VolunteerResponseStatus.ACCEPTED
     response.decided_at = datetime.now(UTC)
     session.add(response)
+    await volunteer_notifications.notify_response_accepted(
+        session, task=task, volunteer_id=response.user_id, response_id=response.id
+    )
     await session.commit()
     await _sync_recruitment_status(session, task.id)
 
+    task = await _load_task(session, task.id, organization_id=organization_id, include_draft=True)
     volunteer = await session.get(User, response.user_id)
-    return {
-        "id": response.id,
-        "task_id": response.task_id,
-        "user_id": response.user_id,
-        "user_name": volunteer.name if volunteer else "",
-        "user_city": volunteer.city if volunteer else None,
-        "volunteer_skills": volunteer.volunteer_skills if volunteer else None,
-        "status": response.status.value,
-        "status_label": RESPONSE_STATUS_LABELS[response.status],
-        "created_at": response.created_at,
-    }
+    await session.refresh(response)
+    return _serialize_response_item(
+        response,
+        volunteer or user,
+        task,
+        accepted=await _accepted_count(session, task.id),
+        can_decide=False,
+    )
 
 
 async def reject_response(
@@ -670,20 +827,20 @@ async def reject_response(
     response.status = VolunteerResponseStatus.REJECTED
     response.decided_at = datetime.now(UTC)
     session.add(response)
+    await volunteer_notifications.notify_response_rejected(
+        session, task=task, volunteer_id=response.user_id, response_id=response.id
+    )
     await session.commit()
 
     volunteer = await session.get(User, response.user_id)
-    return {
-        "id": response.id,
-        "task_id": response.task_id,
-        "user_id": response.user_id,
-        "user_name": volunteer.name if volunteer else "",
-        "user_city": volunteer.city if volunteer else None,
-        "volunteer_skills": volunteer.volunteer_skills if volunteer else None,
-        "status": response.status.value,
-        "status_label": RESPONSE_STATUS_LABELS[response.status],
-        "created_at": response.created_at,
-    }
+    await session.refresh(response)
+    return _serialize_response_item(
+        response,
+        volunteer or user,
+        task,
+        accepted=await _accepted_count(session, task.id),
+        can_decide=False,
+    )
 
 
 async def list_my_tasks(
